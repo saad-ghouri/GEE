@@ -1,0 +1,103 @@
+// Load the shapefile as a feature collection
+var aoi = ee.FeatureCollection('projects/ee-sg-16/assets/Watershed24377');
+
+// Specify the start and end years
+var startYear = 2021-10-01;
+var endYear = 2022-09-30;
+
+// Load the GLDAS dataset (3-hourly)
+var dataset = ee.ImageCollection('NASA/GLDAS/V021/NOAH/G025/T3H');
+
+// Calculate the area of the AOI in square kilometers
+var area = aoi.geometry().area().divide(1e6); // Area in km²
+print('Area of AOI in km²:', area);
+
+// Function to calculate daily runoff totals for a given year
+var getDailyRunoffForYear = function(year) {
+  var startDate = ee.Date.fromYMD(year, 1, 1);
+  var endDate = ee.Date.fromYMD(year, 12, 31); // End of the year
+
+  var dailyRunoff = ee.ImageCollection(
+    // Generate a sequence of dates for each day in the year
+    ee.List.sequence(0, endDate.difference(startDate, 'day').subtract(1)).map(function(dayOffset) {
+      var currentDayStartDate = startDate.advance(dayOffset, 'day');
+      var currentDayEndDate = currentDayStartDate.advance(1, 'day');
+
+      // Filter the collection for the current day
+      var dailyCollection = dataset
+        .filter(ee.Filter.date(currentDayStartDate, currentDayEndDate))
+        .select('Qs_acc'); // Surface runoff (accumulated, mm)
+
+      // Sum runoff over the day
+      var dailySum = dailyCollection.sum()
+          .set('system:time_start', currentDayStartDate.millis())
+          .set('date_str', currentDayStartDate.format('YYYY-MM-dd')) // Store formatted date
+          .set('year', year);
+
+      return dailySum;
+    })
+  );
+
+  return dailyRunoff;
+};
+
+// Initialize an empty collection for all daily runoff data across years
+var allDailyRunoff = ee.ImageCollection([]);
+
+// Loop through each year to accumulate daily runoff
+for (var year = startYear; year <= endYear; year++) {
+  var yearlyRunoff = getDailyRunoffForYear(year);
+  allDailyRunoff = allDailyRunoff.merge(yearlyRunoff);
+}
+
+// Clip the daily runoff data to the area of interest
+var dailyRunoffClipped = allDailyRunoff.map(function(image) {
+  return image.clip(aoi);
+});
+
+// Function to calculate daily runoff volume (m³) and flow rate (cumecs)
+var calculateDailyRunoffInCumecs = function(image) {
+  // Get the total runoff depth (mm) for the current day
+  var runoffDepth = ee.Number(image.reduceRegion({
+    reducer: ee.Reducer.mean(),
+    geometry: aoi,
+    scale: 25000, // GLDAS resolution ~0.25° (~25 km)
+    maxPixels: 1e9
+  }).get('Qs_acc')); // Already in mm
+
+  // Convert runoff depth to volume (m³)
+  var volume = runoffDepth.multiply(area).multiply(1e6).multiply(0.001); // 1e6 m²/km², 0.001 m/mm
+
+  // Get the time information from the image
+  var date = ee.Date(image.get('system:time_start'));
+
+  // Seconds in a day (24 hours * 60 minutes * 60 seconds)
+  var secondsInDay = ee.Number(24 * 3600);
+
+  // Convert volume to flow rate (cumecs)
+  var flowRate = volume.divide(secondsInDay);
+
+  // Return a Feature with the desired properties
+  return ee.Feature(null, {
+    'date': date.format('YYYY-MM-dd'), // Formatted date string
+    'runoff_depth_mm': runoffDepth,
+    'runoff_volume_m3': volume,
+    'flow_rate_cumecs': flowRate
+  });
+};
+
+// Apply the calculation to each daily image and convert to a FeatureCollection
+// This FeatureCollection will be directly used for printing and export.
+var dailyRunoffFeatures = dailyRunoffClipped.map(calculateDailyRunoffInCumecs);
+
+// Print the first few entries of the FeatureCollection for in-editor inspection
+print('Daily Surface Runoff Tabular Data (first 5 entries):', dailyRunoffFeatures.limit(5));
+
+// Export the FeatureCollection to Google Drive as a CSV file
+Export.table.toDrive({
+  collection: dailyRunoffFeatures,
+  description: 'Daily_Surface_Runoff_Cumecs_Data_brongali_21-22',
+  folder: 'GEE_Exports', // You can change this folder name in your Google Drive
+  fileNamePrefix: 'daily_runoff_cumecs',
+  fileFormat: 'CSV'
+});
